@@ -11,3 +11,4 @@ from .cuenta_nacional_gasto import CuentaNacionalGasto
 from .tasa_interes_mercado import TasaInteresMercado
 from .bono_tesoreria_movimiento import BonoTesoreriaMovimiento
 from .bono_tesoreria_stock import BonoTesoreriaStock
+from .pib_trimestral import PibTrimestral
