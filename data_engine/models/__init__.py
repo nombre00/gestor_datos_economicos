@@ -12,3 +12,5 @@ from .tasa_interes_mercado import TasaInteresMercado
 from .bono_tesoreria_movimiento import BonoTesoreriaMovimiento
 from .bono_tesoreria_stock import BonoTesoreriaStock
 from .pib_trimestral import PibTrimestral
+from .tasa_bono_gobierno_internacional import TasaBonoGobiernoInternacional
+from .spread_soberano import SpreadSoberano
