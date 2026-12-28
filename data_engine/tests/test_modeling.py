@@ -8,7 +8,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from data_engine.modeling import curva_tasas, dinamica_deuda, procesos
+from data_engine.modeling import curva_tasas, dinamica_deuda, procesos, tasas_externas
 
 
 class ProcesosTest(unittest.TestCase):
@@ -140,6 +140,21 @@ class DinamicaDeudaTest(unittest.TestCase):
         }, index=base.index)
         separado = dinamica_deuda.separar_ajuste(dinamica, base, financiamiento)
         np.testing.assert_allclose(separado[dinamica_deuda.AJUSTES].sum(axis=1), separado["ajuste"], atol=1e-10)
+
+
+
+class TasasExternasTest(unittest.TestCase):
+    def test_tasa_bono_nuevo_a_10_y_30_anios(self):
+        self.assertAlmostEqual(float(tasas_externas.tasa_bono_nuevo(4.0, 100, 10)), 4.0 + 1.0 - 0.45)
+        self.assertAlmostEqual(float(tasas_externas.tasa_bono_nuevo(4.0, 100, 30)), 4.0 + 1.0 - 0.45 + 0.038 * 20)
+
+    def test_tasa_bono_nuevo_con_ruido(self):
+        tasa = tasas_externas.tasa_bono_nuevo(np.full(3, 4.0), np.full(3, 100.0), 10, ruido=np.array([0.0, 1.0, -1.0]))
+        np.testing.assert_allclose(tasa, [4.55, 4.86, 4.24])
+
+    def test_tipo_cambio_sin_sorpresas_crece_a_la_tasa_de_depreciacion(self):
+        caminos = tasas_externas.tipo_cambio_simulado(1000.0, 1.0, 3.0, np.zeros((12, 2)))
+        np.testing.assert_allclose(caminos[-1], 1000.0 * np.exp(0.01))
 
 
 if __name__ == "__main__":

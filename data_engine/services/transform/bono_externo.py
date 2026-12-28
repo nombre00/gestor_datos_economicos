@@ -15,6 +15,23 @@ MESES = {
     "jul": 7, "ago": 8, "sep": 9, "oct": 10, "nov": 11, "dic": 12,
 }
 
+# Corrección documentada (2026-12-28): la página de Hacienda muestra para los tres bonos en USD emitidos el
+# 27-ene-22 los datos de OTRAS emisiones. Los de Global 2027 y 2034 son los de los bonos sociales en EUROS de
+# jul-2021 (cupón 0,1% / yield 0,296% y 1,3% / 1,310%, spread "sobre tasa mid-swap", nota 5 de la página).
+# Valores reales según Hacienda, "Caso de Estudio: Bonos Sostenibles de la República de Chile 2022" (feb-2022):
+# USD 2027 cupón 2,750%, yield 2,763%, T+110, precio 99,940%; USD 2034 3,500%, 3,507%, T+170, 99,932%;
+# USD 2052 4,000%, 4,055%, T+195. El precio del 2052 (el PDF dice 94,050%, que no calza con cupón 4,000% y
+# yield 4,055%) queda sin corregir hasta verificarlo.
+FECHA_CORRECCION_ENE_2022 = "27-ene-22"
+CORRECCIONES_ENE_2022 = {
+    "Global 2027 en USD": {"Tasa carátula (% a.)": "2,750%", "Yield a la fecha de emisión": "2,763%",
+                           "Spread carátula (pb)": "110", "Precio": "99,940%"},
+    "Global 2034 en USD": {"Tasa carátula (% a.)": "3,500%", "Yield a la fecha de emisión": "3,507%",
+                           "Spread carátula (pb)": "170", "Precio": "99,932%"},
+    "Global 2052 en USD": {"Tasa carátula (% a.)": "4,000%", "Yield a la fecha de emisión": "4,055%",
+                           "Spread carátula (pb)": "195"},
+}
+
 
 @dataclass
 class RegistroBonoExterno:
@@ -167,6 +184,24 @@ def _limpiar_tablas_crudas(tablas: list[pd.DataFrame]) -> pd.DataFrame:
     # "137,5", no "1375".
     fila_global_2037 = df[(df["bono"] == "Global 2037 en USD") & (df["Fecha emisión"] == "13-ene-25")].index
     df.loc[fila_global_2037, "Spread carátula (pb)"] = "137,5"
+
+    # Corrección documentada de los bonos en USD del 27-ene-22 (ver CORRECCIONES_ENE_2022 arriba).
+    # Se compara con los espacios normalizados: la fuente mezcla espacios dobles y espacios duros (\xa0)
+    # en los nombres. Si Hacienda corrige la página o cambia los nombres, el ValueError avisa en vez de
+    # corregir la fila equivocada.
+    nombre_normalizado = df["bono"].astype(str).str.replace(r"\s+", " ", regex=True).str.strip()
+    fecha_normalizada = df["Fecha emisión"].astype(str).str.replace(r"\s+", "", regex=True)
+    for nombre, valores in CORRECCIONES_ENE_2022.items():
+        filas = df[(nombre_normalizado == nombre) & (fecha_normalizada == FECHA_CORRECCION_ENE_2022)].index
+        if len(filas) != 1:
+            candidatas = df.loc[nombre_normalizado.str.contains(nombre[:11], regex=False), ["bono", "Fecha emisión"]]
+            raise ValueError(
+                f"Corrección {FECHA_CORRECCION_ENE_2022}: se esperaba 1 fila para {nombre!r}, hay {len(filas)}. "
+                f"Filas parecidas: {candidatas.to_dict('records')}"
+            )
+        for columna, valor in valores.items():
+            df[columna] = df[columna].astype(object)   # read_html puede haberla leído como numérica
+            df.loc[filas, columna] = valor
 
     return df
 
