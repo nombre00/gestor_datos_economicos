@@ -14,3 +14,4 @@ from .bono_tesoreria_stock import BonoTesoreriaStock
 from .pib_trimestral import PibTrimestral
 from .tasa_bono_gobierno_internacional import TasaBonoGobiernoInternacional
 from .spread_soberano import SpreadSoberano
+from .colocacion_tesoreria import ColocacionTesoreria, TipoColocacion

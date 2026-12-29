@@ -1,14 +1,19 @@
-"""Pruebas de data_engine/modeling (procesos, curva_tasas y dinamica_deuda).
-No usan la base de datos: trabajan con datos fabricados cuyos resultados se conocen de antemano.
+"""Pruebas de data_engine/modeling (procesos, curva_tasas, dinamica_deuda, tasas_externas y cartera) y del
+transform del dataset 14 (colocaciones de Tesorería). No usan la base de datos: trabajan con datos fabricados cuyos resultados se conocen de antemano.
 
 Correr con:  python manage.py test data_engine.tests
 """
+import tempfile
 import unittest
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from data_engine.modeling import curva_tasas, dinamica_deuda, procesos, tasas_externas
+from data_engine.modeling import cartera, curva_tasas, dinamica_deuda, procesos, tasas_externas
+from data_engine.services.transform import colocacion_tesoreria
 
 
 class ProcesosTest(unittest.TestCase):
@@ -142,7 +147,6 @@ class DinamicaDeudaTest(unittest.TestCase):
         np.testing.assert_allclose(separado[dinamica_deuda.AJUSTES].sum(axis=1), separado["ajuste"], atol=1e-10)
 
 
-
 class TasasExternasTest(unittest.TestCase):
     def test_tasa_bono_nuevo_a_10_y_30_anios(self):
         self.assertAlmostEqual(float(tasas_externas.tasa_bono_nuevo(4.0, 100, 10)), 4.0 + 1.0 - 0.45)
@@ -155,6 +159,102 @@ class TasasExternasTest(unittest.TestCase):
     def test_tipo_cambio_sin_sorpresas_crece_a_la_tasa_de_depreciacion(self):
         caminos = tasas_externas.tipo_cambio_simulado(1000.0, 1.0, 3.0, np.zeros((12, 2)))
         np.testing.assert_allclose(caminos[-1], 1000.0 * np.exp(0.01))
+
+
+class CarteraTest(unittest.TestCase):
+    def test_parsear_nemotecnicos_locales(self):
+        self.assertEqual(cartera.parsear_nemotecnico("BTP0600433"), (6.0, date(2033, 4, 1)))
+        self.assertEqual(cartera.parsear_nemotecnico("BTU0300130"), (3.0, date(2030, 1, 1)))
+        self.assertEqual(cartera.parsear_nemotecnico("BTP0000527"), (0.0, date(2027, 5, 1)))
+        self.assertEqual(cartera.parsear_nemotecnico("BTP0231028"), (2.3, date(2028, 10, 1)))
+        self.assertEqual(cartera.nemotecnico_local("btu", 3.0, date(2030, 1, 1)), "BTU0300130")
+
+    def test_parsear_nemotecnicos_globales(self):
+        self.assertEqual(cartera.parsear_nemotecnico("CHI 3 7/8 05/08/20"), (3.875, date(2020, 8, 5)))
+        self.assertEqual(cartera.parsear_nemotecnico("CHI 0.1 26/01/27"), (0.1, date(2027, 1, 26)))
+        self.assertEqual(cartera.parsear_nemotecnico("CHI 4 31/01/52"), (4.0, date(2052, 1, 31)))
+
+    def test_nemotecnico_desconocido_falla(self):
+        with self.assertRaises(ValueError):
+            cartera.parsear_nemotecnico("LETRA 2025")
+
+    def test_reapertura_se_suma_al_bono_original(self):
+        dipres = cartera.cartera_dipres([
+            {"nemotecnico": "BTP0600433", "moneda": "CLP", "anio": 2024, "stock_final": 100.0},
+            {"nemotecnico": "BTP0600124", "moneda": "CLP", "anio": 2024, "stock_final": 0.0},
+        ], 2024)
+        nueva = cartera.colocaciones_locales([{
+            "tipo_instrumento": "btp", "fecha_emision": date(2025, 3, 1), "fecha_vencimiento": date(2033, 4, 1),
+            "monto_colocado": 0.00005, "monto_emitido": None, "tasa_caratula": 6.0,
+        }], date(2025, 1, 1), date(2026, 12, 31))
+        resultado = cartera.consolidar(dipres, nueva)
+        self.assertEqual(len(resultado), 1)
+        self.assertAlmostEqual(resultado.loc[0, "nominal"], 150.0)
+
+    def test_en_pesos_convierte_e_intereses(self):
+        c = pd.DataFrame([{"nemotecnico": "X", "moneda": "usd", "vencimiento": date(2030, 1, 1),
+                           "cupon": 5.0, "nominal": 1000.0}])
+        r = cartera.en_pesos(c, {"usd": 900.0})
+        self.assertAlmostEqual(r.loc[0, "nominal_clp"], 900_000.0)
+        self.assertAlmostEqual(r.loc[0, "intereses_anuales_clp"], 45_000.0)
+
+    def test_tasa_cupon_cero_en_pesos(self):
+        movimientos = [{"nemotecnico": "BTP0000527", "moneda": "clp", "fecha": date(2022, 5, 1),
+                        "tipo_movimiento": "emision_caja", "monto_nominal": 100.0, "monto_liquidacion": 100 / 1.05 ** 5}]
+        tasas = cartera.tasa_cupon_cero(movimientos)
+        self.assertAlmostEqual(tasas["BTP0000527"], 5.0, places=1)
+
+    def test_cupon_cero_sin_tasa_falla(self):
+        c = pd.DataFrame([{"nemotecnico": "BTP0000527", "moneda": "clp", "vencimiento": date(2027, 5, 1),
+                           "cupon": 0.0, "nominal": 100.0}])
+        with self.assertRaises(ValueError):
+            cartera.con_tasa_costo(c, {})
+
+    def test_cupon_cero_con_tasa_de_respaldo(self):
+        c = pd.DataFrame([{"nemotecnico": "BTP0000527", "moneda": "clp", "vencimiento": date(2027, 5, 1),
+                           "cupon": 0.0, "nominal": 100.0}])
+        r = cartera.con_tasa_costo(c, {}, tasa_respaldo={"clp": 5.5})
+        self.assertAlmostEqual(r.loc[0, "tasa_costo"], 5.5)
+
+    def test_reapertura_de_hacienda_se_suma_al_bono_dipres(self):
+        # Una reapertura del dataset 14 (vencimiento 01-abr-56) cae en el mismo bono que la DIPRES (día 1 del mes).
+        base = cartera.cartera_dipres(
+            [{"nemotecnico": "BTP0610456", "moneda": "CLP", "anio": 2024, "stock_final": 1e12}], 2024)
+        colocadas = cartera.colocaciones_tesoreria([
+            {"fecha_colocacion": date(2025, 1, 30), "nemotecnico": "BTP0610456", "tipo": "btp", "moneda": "clp",
+             "cupon": Decimal("6.1"), "vencimiento": date(2056, 4, 1), "monto": Decimal("33000000000")},
+            {"fecha_colocacion": date(2025, 2, 4), "nemotecnico": "BTP0001025", "tipo": "letra", "moneda": "clp",
+             "cupon": Decimal("0"), "vencimiento": date(2025, 10, 24), "monto": Decimal("4e11")},
+            {"fecha_colocacion": date(2027, 1, 5), "nemotecnico": "BTP0610456", "tipo": "btp", "moneda": "clp",
+             "cupon": Decimal("6.1"), "vencimiento": date(2056, 4, 1), "monto": Decimal("1e10")},
+        ], date(2025, 1, 1), date(2026, 12, 31), incluir_letras=False)
+        total = cartera.consolidar(base, colocadas)
+        self.assertEqual(len(total), 1)
+        self.assertEqual(total.loc[0, "nominal"], 1.033e12)
+
+
+class ColocacionTesoreriaTransformTest(unittest.TestCase):
+    # Dos filas con los dos formatos de comillas de Hacienda (2025 y 2026), "sept", un global y la corrección.
+    CSV = (
+        '"Resumen colocaciones 2025"\n\n"Fecha Colocación";Bono;Nemo;ISIN;Vencimiento;"Colocado (Moneda Original)"\n'
+        '"\n15-abr-25";"BTP-2029 (R)";BTP0581029;CL0002951094;01-oct-29;80.000.000\n'
+        '"\n24-jun-25";"EUR 3,80 2035";N.A.;XS3107229281;01-jul-35;1.300.000.000\n'
+        '27-ene-26";"Letra Septiembre 2026 Pesos";BTP0000926;CL0003068666;29-sept-26;"350.000.000.000\n'
+        '27-ene-26";"BTU-2028 (R)";BTU0001028;CL0002668839;01-oct-28;"800.000   \n'
+    )
+
+    def test_leer_archivo(self):
+        with tempfile.TemporaryDirectory() as carpeta:
+            ruta = Path(carpeta) / "Resumen colocaciones 2025.csv"
+            ruta.write_text(self.CSV, encoding="utf-8")
+            filas = colocacion_tesoreria.transformar([ruta])
+        self.assertEqual(len(filas), 4)
+        btp, eur, letra, btu = filas
+        self.assertEqual(btp["monto"], Decimal("80000000000"))        # corrección de los tres ceros
+        self.assertTrue(btp["es_reapertura"])
+        self.assertEqual((eur["nemotecnico"], eur["moneda"], eur["cupon"]), ("CHI 3.8 01/07/35", "eur", Decimal("3.80")))
+        self.assertEqual((letra["tipo"], letra["vencimiento"]), ("letra", date(2026, 9, 29)))
+        self.assertEqual((btu["moneda"], btu["monto"], btu["cupon"]), ("uf", Decimal("800000"), Decimal("0")))
 
 
 if __name__ == "__main__":
