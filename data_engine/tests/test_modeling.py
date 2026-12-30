@@ -1,4 +1,4 @@
-"""Pruebas de data_engine/modeling (procesos, curva_tasas, dinamica_deuda, tasas_externas y cartera) y del
+"""Pruebas de data_engine/modeling (procesos, curva_tasas, dinamica_deuda, tasas_externas, cartera y motor_deuda) y del
 transform del dataset 14 (colocaciones de Tesorería). No usan la base de datos: trabajan con datos fabricados cuyos resultados se conocen de antemano.
 
 Correr con:  python manage.py test data_engine.tests
@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from data_engine.modeling import cartera, curva_tasas, dinamica_deuda, procesos, tasas_externas
+from data_engine.modeling import cartera, curva_tasas, dinamica_deuda, motor_deuda, procesos, tasas_externas
 from data_engine.services.transform import colocacion_tesoreria
 
 
@@ -255,6 +255,60 @@ class ColocacionTesoreriaTransformTest(unittest.TestCase):
         self.assertEqual((eur["nemotecnico"], eur["moneda"], eur["cupon"]), ("CHI 3.8 01/07/35", "eur", Decimal("3.80")))
         self.assertEqual((letra["tipo"], letra["vencimiento"]), ("letra", date(2026, 9, 29)))
         self.assertEqual((btu["moneda"], btu["monto"], btu["cupon"]), ("uf", Decimal("800000"), Decimal("0")))
+
+
+class MotorDeudaTest(unittest.TestCase):
+    @staticmethod
+    def _cartera(filas):
+        return pd.DataFrame(filas, columns=["nemotecnico", "moneda", "vencimiento", "nominal", "tasa_costo"])
+
+    def test_ejemplo_a_mano(self):
+        # Un bono en pesos de 100 al 5% que vence en 2028; sin déficit primario; se refinancia todo a 2 años al 6%.
+        # 2027: intereses 5, se emiten 5 (vencen 2029). 2028: intereses 5 + 0,3; vencen 100; se emiten 105,3.
+        # 2029: intereses 0,3 + 6,318; vencen los 5 de 2027; se emiten 11,618.
+        c = self._cartera([("BTP", "clp", date(2028, 3, 1), 100.0, 5.0)])
+        r = motor_deuda.simular(c, range(2027, 2030), np.full((3, 1), 1000.0), {}, {"BTP 2": 6.0}, 0.0,
+                                estrategia=(("BTP 2", "clp", 2, 1.0),))
+        np.testing.assert_allclose(r["intereses"][:, 0], [5.0, 5.3, 6.618])
+        np.testing.assert_allclose(r["amortizaciones"][:, 0], [0.0, 100.0, 5.0])
+        np.testing.assert_allclose(r["emision"][:, 0], [5.0, 105.3, 11.618])
+        np.testing.assert_allclose(r["deuda"][:, 0], [105.0, 110.3, 116.918])
+
+    def test_identidad_deuda_igual_deficit_mas_intereses(self):
+        # Con tipos de cambio constantes, la deuda sube exactamente déficit primario + intereses − uso de activos.
+        c = self._cartera([("A", "clp", date(2028, 1, 1), 300.0, 4.0), ("B", "uf", date(2031, 1, 1), 10.0, 2.0)])
+        rng = np.random.default_rng(3)
+        pib = 1000 * (1 + rng.random((6, 4)))
+        r = motor_deuda.simular(
+            c, range(2027, 2033), pib, {"uf": 40.0}, {"BTP 5": 6 * np.ones((6, 4)), "BTU 3": 3.0}, 1.5,
+            estrategia=(("BTP 5", "clp", 5, 0.6), ("BTU 3", "uf", 3, 0.4)), uso_activos=np.arange(6.0))
+        deuda_previa = np.vstack([np.full(4, 300.0 + 10.0 * 40), r["deuda"][:-1]])
+        cambio = r["deuda"] - deuda_previa
+        np.testing.assert_allclose(cambio, r["deficit_primario"] + r["intereses"] - np.arange(6.0)[:, None])
+
+    def test_valorizacion_por_tipo_de_cambio(self):
+        # Un bono en dólares a tasa 0 y sin déficit: la deuda en pesos solo sigue al dólar.
+        c = self._cartera([("CHI", "usd", date(2040, 1, 1), 10.0, 0.0)])
+        r = motor_deuda.simular(c, [2027, 2028], np.full((2, 1), 1000.0), {"usd": np.array([2.0, 4.0])},
+                                {"BTP 10": 5.0}, 0.0, estrategia=(("BTP 10", "clp", 10, 1.0),))
+        np.testing.assert_allclose(r["deuda"][:, 0], [20.0, 40.0])
+        np.testing.assert_allclose(r["deuda_pib"][:, 0], [2.0, 4.0])
+
+    def test_falta_tipo_de_cambio_falla(self):
+        c = self._cartera([("CHI", "eur", date(2040, 1, 1), 10.0, 1.0)])
+        with self.assertRaises(ValueError):
+            motor_deuda.simular(c, [2027], np.full((1, 1), 1000.0), {}, {"BTP 10": 5.0}, 0.0,
+                                estrategia=(("BTP 10", "clp", 10, 1.0),))
+
+    def test_a_anual_y_costo_en_riesgo(self):
+        fechas = pd.date_range("2027-01-01", periods=24, freq="MS")
+        matriz = np.arange(24.0)[:, None] * np.ones((1, 3))
+        np.testing.assert_allclose(motor_deuda.a_anual(matriz, fechas, [2027, 2028])[:, 0], [5.5, 17.5])
+        np.testing.assert_allclose(motor_deuda.a_anual(matriz, fechas, [2027, 2028], "cierre")[:, 0], [11, 23])
+        with self.assertRaises(ValueError):
+            motor_deuda.a_anual(matriz, fechas, [2029])
+        tabla = motor_deuda.costo_en_riesgo(np.arange(101.0)[None, :], [2027])
+        self.assertAlmostEqual(tabla.loc[2027, "costo_en_riesgo"], 45.0)
 
 
 if __name__ == "__main__":
